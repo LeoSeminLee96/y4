@@ -73,7 +73,7 @@ Self-written by Y4 (Phase B already shipped):
   Isabelle) for the seL4-team inbound contract (R7).
 - `boot/` — Limine + seL4 chain harness (`logicutils`-driven cmake
   invocation per [`MEMORY/y4_build_decisions.md`](./.claude-memories/y4_build_decisions.md)).
-- `kernel/` — root task (`Hello, Y4` milestone).
+- `kernel/` — root task with a reusable 4 KiB frame allocator and typed mappings.
 
 Self-written by Y4 (Phase C onwards):
 
@@ -140,7 +140,7 @@ Subsystem status:
 | `ipc/`    | ✅ 18 tests, Verus refinement proofs     | scheme verbs + LWKT msgport hybrid |
 | `alloc/`  | ✅ 22+2 tests, Verus refinement proofs   | DragonFly SLAB + hardened backend |
 | `capsules/` | ✅ 16 tests                            | PCIe enum (P1/P2/P3) |
-| `kernel/` | ✅ qemu-smoke PASS                       | "Hello, Y4" on serial |
+| `kernel/` | ✅ qemu-smoke PASS                       | two mapped 4 KiB frames, remap and reuse |
 | `hiu/`    | ⏳ unblocked, not started                | `docs/hiu_abi.md` v1.0 frozen (2026-10-22) |
 
 ## Build / test / verify
@@ -171,7 +171,7 @@ just sel4-build           # seL4 16.0.0 → kernel.elf
 just limine-build         # Limine 12.9.4 host-side binaries
 just roottask-build       # y4-roottask ELF
 just iso-build            # xorriso ISO with kernel + roottask + Limine
-just qemu-smoke           # require Hello, Y4 and Frame probe: PASS
+just qemu-smoke           # check greeting, slot reuse and frame probe
 just qemu-boot            # interactive (Ctrl-A x to exit)
 ```
 

@@ -85,6 +85,10 @@ fn sel4_headers() -> [String; 11] {
 #[path = "src/entry.rs"]
 mod entry;
 
+#[cfg(test)]
+#[path = "src/frames.rs"]
+mod frames;
+
 #[test]
 fn isolated_ipc_buffers() {
     let mut gcc = Command::new("gcc");

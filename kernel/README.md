@@ -8,10 +8,11 @@ milestone: print **`Hello, Y4`** on the serial console. The next line
 shows the virtual address of the seL4 BootInfo frame in hexadecimal.
 The root task then prints the first empty slot, the exclusive end of
 the range and the number of empty slots in decimal. The next line counts
-normal RAM regions of at least 4 KiB and, if any qualify, shows the
-first matching untyped capability slot. If both resources are available,
-the root task creates one 4 KiB frame, maps it, checks a volatile write
-and read, unmaps it and deletes the capability before idling.
+normal RAM regions of at least 4 KiB. The QEMU probe maps two frames,
+checks both ends of each page across a remap, then deletes both
+and verifies reuse of the original untyped and destination slot. A boot
+with room for only one frame still runs the sequential probe. The 512 MiB
+QEMU smoke test requires both frames.
 
 This crate is excluded from the main cargo workspace (`Cargo.toml` of
 the workspace root, `exclude = ["proofs/verus", "kernel"]`) because it
@@ -28,8 +29,14 @@ kernel/
 ├── linker.ld                 # link at 0x40_0000, entry _start
 ├── src/c/bootinfo.c          # BootInfo and seL4 frame operations
 ├── src/entry.rs              # claim the boot stack before calling Rust
-├── src/main.rs               # rust_main, frame probe and idle loop
-└── tests/boot_ipc.c          # hosted IPC isolation and non-owner checks
+├── src/main.rs               # rust_main and idle loop
+├── src/slots.rs              # boot-thread slot reservations and tests
+├── src/untyped.rs            # 4 KiB allocation and per-parent accounting
+├── src/frames.rs             # FrameAllocator, Frame and MappedFrame
+├── src/frame_sel4.rs         # libsel4 adapter and boot initialization
+├── src/frame_probe.rs        # integration checks through the safe API
+├── tests/frame_allocator.rs  # hosted backend and fault injection
+└── tests/boot_ipc.c          # address bounds, IPC isolation and non-owner checks
 ```
 
 ## Build / boot
@@ -42,9 +49,9 @@ headers from the same x86-64 debug build as the boot ISO.
 just sel4-build               # configure and build seL4 for x86_64-debug
 just limine-build             # build the bootloader if needed
 just roottask-build           # generate libsel4 headers and build the root task
-just boot-thread-test         # host threads race for entry and check IPC isolation
+just boot-thread-test         # slot, address, entry and IPC isolation tests
 just iso-build                # repacks ISO with the roottask as a multiboot module
-just qemu-smoke               # require Hello, Y4 and Frame probe: PASS
+just qemu-smoke               # check greeting, slot reuse and frame probe
 just qemu-boot                # interactive QEMU
 ```
 
@@ -70,25 +77,51 @@ to launch a worker. The hosted tests use 32 contenders per test and
 replace seL4 calls with traps. The QEMU smoke test exercises the actual
 initial thread and syscalls on the single-CPU debug kernel.
 
+## Boot resource lifetime
+
+The boot thread tracks up to 4096 initially empty slots in a 512-byte
+bitmap. An oversized range stops the probe. Each reservation borrows
+the bitmap and cannot be copied or sent to another thread. Only successful
+capability deletion releases its bit. A failed Retype or Delete leaves the
+bit set. Construct the allocator once and share it across all allocations.
+Its handles borrow the same slot and RAM ledgers.
+
+`allocate()` returns an unmapped `Frame`. Calling `map()` consumes it and
+returns a `MappedFrame` with bounded word access. Calling `unmap()` returns
+the original frame for remapping or `free()`. A failed Map or Unmap consumes
+the handle and attempts Delete. A Delete error takes precedence. Dropping
+a handle on early return attempts cleanup without reporting errors.
+
+The untyped manager assumes exclusive use of the initial RAM capabilities,
+4 KiB children and one capability per child. It picks the smallest region
+with room and breaks ties by slot order. A parent can restart at offset zero
+only after its final child is deleted. Retype or Delete failure disables
+the affected parent for the rest of the probe.
+
+The C boundary trusts seL4 to supply a mapped BootInfo page. It checks
+the adjacent IPC page, CNode bounds, untyped descriptors and room for the
+whole mapping below the user limit before accessing the new page.
+The model covers protocol states, with the FFI, page tables and hardware
+outside its scope.
+
 ## seL4 ABI surface used
 
 - **BootInfo** — seL4 passes the frame address in `rdi` on x86-64.
   `_start` preserves it as the first argument to `rust_main`. The C helper
   reads `empty.start` and `empty.end` using the seL4 headers. Check that
   the empty slot line reports `count = end - start`. For the RAM count,
-  each `untypedList[i]` with `isDevice == 0` and `sizeBits >= 12` counts
-  once. Its capability occupies slot `untyped.start + i`.
+  each non-device descriptor with `sizeBits` from `seL4_PageBits` through
+  `seL4_MaxUntypedBits` counts once. Its slot is `untyped.start + i`.
 - **`seL4_Untyped_Retype`** — the boot thread supplies
   `BootInfo.ipcBuffer` to the inline libsel4 stubs through TLS. Check
-  that the Retype line reports `untyped_slot` equal to `first_slot`,
-  `frame_slot` equal to the initial empty `start`, and `error=0`.
+  that the first and last Retype lines report the same `untyped_slot`,
+  with `frame_slot` equal to the initial empty `start`.
   On success the destination holds an unmapped frame capability.
   BootInfo is a snapshot and still lists that slot as initially empty.
-- **`seL4_X86_Page_Map`** — the probe uses the first page after BootInfo
-  and its `extraBIPages` mappings in the initial x86-64 VSpace. This
-  assumes no other mappings since boot. If that page needs another page
-  table, Map fails and the probe skips the memory access. On success
-  the root task writes and reads `0x5934CAFE1234ABCD` at the page start.
+- **`seL4_X86_Page_Map`** — the allocator reserves one virtual page per
+  slot, starting after BootInfo and its `extraBIPages` mappings. The offset
+  in pages is `frame_slot - empty.start`. Other VSpace users must leave this
+  range free. Map fails if a required page table is missing.
 - **`seL4_X86_Page_Unmap` and `seL4_CNode_Delete`** — every successful
   Map is followed by Unmap, even on a readback mismatch. After a successful
   Retype, the probe always attempts to delete the frame cap. Only matching

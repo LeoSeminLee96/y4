@@ -7,9 +7,8 @@
 //! Layout:
 //!
 //! - **`_start`** — claims the initial stack once and calls [`rust_main`].
-//! - **[`rust_main`]** — prints the boot information and probes one temporary frame,
-//!   then enters an idle loop (root task must not return; doing so
-//!   delivers a fault to seL4 which would panic the kernel).
+//! - **[`rust_main`]** — prints boot information and tests frame slot reuse,
+//!   then enters an idle loop. The initial task has no caller to return to.
 //! - **[`debug_put_char`]** — invokes the seL4 `SysDebugPutChar = -9`
 //!   syscall via inline asm.  Available because the kernel was built
 //!   with `KernelDebugBuild = ON` and `KernelPrinting = ON`
@@ -25,6 +24,8 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod entry;
+mod frame_probe;
+mod frames;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -33,6 +34,8 @@ use core::panic::PanicInfo;
 /// `build/sel4/x86_64-debug/gen_headers/arch/api/syscall.h`).
 const SYS_DEBUG_PUT_CHAR: i64 = -9;
 
+// Keep the generated seL4 layout in C. Rust receives only scalar values
+// and checks each success flag before interpreting the output words.
 unsafe extern "C" {
     fn y4_init_boot_ipc(boot_info: usize) -> bool;
     fn y4_get_empty_slots(
@@ -41,15 +44,6 @@ unsafe extern "C" {
         end: *mut usize,
         count: *mut usize,
     ) -> bool;
-    fn y4_count_ram_regions(
-        boot_info: usize,
-        region_count: *mut usize,
-        first_slot: *mut usize,
-    ) -> bool;
-    fn y4_retype_frame(boot_info: usize, untyped_slot: usize, frame_slot: usize) -> usize;
-    fn y4_map_frame(boot_info: usize, frame_slot: usize, vaddr: *mut usize) -> usize;
-    fn y4_unmap_frame(frame_slot: usize) -> usize;
-    fn y4_delete_frame(frame_slot: usize) -> usize;
 }
 
 /// Print the greeting and initial capability information, then idle.
@@ -83,38 +77,26 @@ unsafe extern "C" fn rust_main(boot_info: usize) -> ! {
         debug_put_string(b"BootInfo: invalid empty slot range\n");
     }
 
-    let (mut region_count, mut first_slot) = (0, 0);
-    // SAFETY: The BootInfo frame is still mapped and the outputs are distinct.
-    let ram_valid =
-        unsafe { y4_count_ram_regions(boot_info, &raw mut region_count, &raw mut first_slot) };
-    if ram_valid {
+    if valid && count > 0 {
+        let mut sizes = [0; frames::MAX_REGIONS];
+        // SAFETY: The sole boot owner controls the initial CNode, RAM
+        // untypeds and the virtual pages following the extra BootInfo pages.
+        let Ok(allocator) =
+            (unsafe { frames::FrameAllocator::from_boot(boot_info, start, end, &mut sizes) })
+        else {
+            debug_put_string(b"Invalid frame layout\nFrame probe: FAIL\n");
+            idle();
+        };
         debug_put_string(b"BootInfo RAM regions >= 4 KiB: count=");
-        debug_put_decimal(region_count);
-        if region_count > 0 {
-            debug_put_string(b" first_slot=");
-            debug_put_decimal(first_slot);
-        }
+        debug_put_decimal(allocator.region_count());
         debug_put_char(b'\n');
-    } else {
-        debug_put_string(b"BootInfo: invalid untyped range\n");
-    }
-
-    if valid && count > 0 && ram_valid && region_count > 0 {
-        // SAFETY: Only this thread uses the initial IPC buffer. No slot has been
-        // consumed since boot, so the first empty slot is still available.
-        let error = unsafe { y4_retype_frame(boot_info, first_slot, start) };
-        debug_put_string(b"Retype 4 KiB: untyped_slot=");
-        debug_put_decimal(first_slot);
-        debug_put_string(b" frame_slot=");
-        debug_put_decimal(start);
-        debug_result(error);
-        if error == 0 {
-            // SAFETY: Retype installed the sole frame cap in start.
-            // No mappings have changed since boot.
-            unsafe { probe_frame(boot_info, start) };
+        if frame_probe::run(&allocator, start) {
+            debug_put_string(b"Frame probe: PASS\n");
+        } else {
+            debug_put_string(b"Frame probe: FAIL\n");
         }
     } else {
-        debug_put_string(b"Retype skipped: need a RAM untyped and an empty slot\n");
+        debug_put_string(b"Retype skipped: need an empty slot\n");
     }
 
     idle()
@@ -122,53 +104,12 @@ unsafe extern "C" fn rust_main(boot_info: usize) -> ! {
 
 fn idle() -> ! {
     loop {
-        // `hlt` is ring-0 only; in ring-3 it would GP-fault and seL4
-        // would restart the root task, looping the greeting forever.
-        // `pause` is ring-3 safe and gives the CPU a back-off hint.
+        // The root task runs in user mode, where HLT would fault. PAUSE
+        // is a spin-loop hint. It does not block this thread or yield to
+        // the scheduler. A future event loop should wait on an endpoint.
         unsafe {
             asm!("pause", options(nomem, nostack, preserves_flags));
         }
-    }
-}
-
-/// Consume the newly retyped frame. Only access it between Map and Unmap.
-unsafe fn probe_frame(boot_info: usize, frame_slot: usize) {
-    const PATTERN: usize = 0x5934_CAFE_1234_ABCD;
-    let mut addr = 0;
-    // SAFETY: BootInfo is live, and addr is writable for this call.
-    let map = unsafe { y4_map_frame(boot_info, frame_slot, &raw mut addr) };
-    debug_put_string(b"Map 4 KiB: vaddr=0x");
-    debug_put_hex(addr);
-    debug_result(map);
-
-    let mut checked = false;
-    if map == 0 {
-        let word = core::ptr::without_provenance_mut::<usize>(addr);
-        // SAFETY: Map installed a fresh, page-aligned, read/write RAM page
-        // outside Rust allocations. This thread has exclusive access.
-        let value = unsafe {
-            word.write_volatile(PATTERN);
-            word.read_volatile()
-        };
-        debug_put_string(b"Readback: 0x");
-        debug_put_hex(value);
-        debug_put_char(b'\n');
-
-        // SAFETY: The cap still owns this mapping. Do not use word again.
-        let unmap = unsafe { y4_unmap_frame(frame_slot) };
-        debug_put_string(b"Unmap 4 KiB:");
-        debug_result(unmap);
-        checked = value == PATTERN && unmap == 0;
-    }
-
-    // SAFETY: We own this slot even on a failed Map, readback or Unmap.
-    let delete = unsafe { y4_delete_frame(frame_slot) };
-    debug_put_string(b"Delete frame:");
-    debug_result(delete);
-    if checked && delete == 0 {
-        debug_put_string(b"Frame probe: PASS\n");
-    } else {
-        debug_put_string(b"Frame probe: FAIL\n");
     }
 }
 

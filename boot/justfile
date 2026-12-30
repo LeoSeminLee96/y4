@@ -71,7 +71,8 @@ qemu-boot target="x86_64-debug":
         -display none \
         -no-reboot
 
-# Require one greeting and one completed frame probe in the same boot.
+# The 512 MiB configuration must support two live frames and a fresh
+# allocation from the original parent after both children have gone.
 # The root task idles after the probe, so timeout is expected.
 qemu-smoke target="x86_64-debug":
     @timeout 15 qemu-system-x86_64 \
@@ -79,10 +80,12 @@ qemu-smoke target="x86_64-debug":
         -cdrom ../build/iso/y4-{{target}}.iso \
         -serial mon:stdio -display none -no-reboot 2>&1 \
         | tee /tmp/y4-qemu-smoke.log \
-        | awk '/^Hello, Y4\r?$/ { hello++ } /^Frame probe: PASS\r?$/ && hello { ok++ } \
+        | awk '/^Hello, Y4\r?$/ { hello++ } /^Two mapped frames: PASS\r?$/ && hello { pair++ } \
+               /^Frame slot reuse: PASS\r?$/ && pair { reuse++ } \
+               /^Frame probe: PASS\r?$/ && reuse { ok++ } \
                /^Frame probe: FAIL|\[y4-roottask\] PANIC/ { failed=1 } \
-               END { exit !(hello == 1 && ok == 1 && !failed) }' \
-        && echo "[qemu-smoke] PASS — greeting and 4 KiB frame probe" \
+               END { exit !(hello == 1 && pair == 1 && reuse == 1 && ok == 1 && !failed) }' \
+        && echo "[qemu-smoke] PASS — independent mappings, remap and frame reuse" \
         || (echo "[qemu-smoke] FAIL — check boot and frame probe log"; cat /tmp/y4-qemu-smoke.log; exit 1)
 
 # --- Cleanup ------------------------------------------------------------

@@ -187,7 +187,7 @@ fip-qemu:
 
 # --- Phase B step 5: kernel/ root task ----------------------------------
 
-# Host-side concurrency regression tests using the x86-64 debug ABI.
+# Host-side untyped, slot, address and concurrency tests using the x86-64 debug ABI.
 boot-thread-test:
     cmake --build build/sel4/x86_64-debug --target sel4_generated
     cd kernel && mkdir -p target && rustc --edition=2024 --test build.rs -o target/boot-thread-test && target/boot-thread-test
@@ -225,7 +225,7 @@ iso-build target="x86_64-debug":
 qemu-boot target="x86_64-debug":
     cd boot && just qemu-boot {{target}}
 
-# Check the root task greeting and complete 4 KiB frame probe.
+# Check two live frames and reuse of the original untyped and slot.
 qemu-smoke target="x86_64-debug":
     cd boot && just qemu-smoke {{target}}
 
@@ -273,7 +273,8 @@ ci:
     @just _gate fmt-check  "$(just _rust-deps)"
     @just _gate lint       "$(just _rust-deps)"
     @just _gate test       "$(just _rust-deps)"
-    @just _gate bare-metal "$(just _rust-deps)"
+    @just _gate boot-thread-test "$(just _boot-deps)"
+    @just _gate bare-metal "$(just _rust-deps) $(just _boot-deps)"
     @just _gate msrv       "$(just _rust-deps)"
     @just _gate fip-prelint "$(just _rust-deps) ./fip/prelint/Cargo.lock ./fip/prelint/expected.txt ./fip/prelint/workspace.expected"
     @just _gate proofs     "$(find proofs -type f \( -name '*.rs' -o -name '*.v' -o -name 'Cargo.toml' -o -name '_CoqProject' -o -name 'justfile' \) 2>/dev/null | sort) ./fip/core/src/lib.rs ./fip/core/Cargo.toml ./Cargo.lock ./justfile {{stamp_store}}/toolchain.txt"
@@ -282,6 +283,10 @@ ci:
 # under qemu-user at idle priority (hash-gated like the rest).
 ci-push: ci
     @just _gate fip-qemu "$(just _rust-deps)"
+
+# Include C sources and the link layout in the kernel gates.
+_boot-deps:
+    @{ find kernel/src kernel/tests -type f | sort; printf '%s\n' kernel/build.rs kernel/linker.ld kernel/Cargo.toml kernel/.cargo/config.toml boot/x86_64-debug.cmake third_party/sel4-pin.txt rust-toolchain.toml justfile {{stamp_store}}/toolchain.txt; }
 
 # Dependency list of the Rust gates (see `ci`).
 _rust-deps:

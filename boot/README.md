@@ -90,9 +90,10 @@ just qemu-boot
   19 KB)
 - ✅ `just iso-build` — hybrid BIOS+UEFI ISO with kernel + roottask +
   Limine via xorriso
-- ✅ `just qemu-smoke` — 시리얼에서 `Hello, Y4`와 `Frame probe: PASS`를
-  순서대로 확인한다. 4 KiB 프레임의 매핑, 쓰기·읽기, 매핑 해제와 슬롯 반환이
-  모두 성공해야 통과한다.
+- ✅ `just qemu-smoke` — 시리얼에서 `Hello, Y4`, `Two mapped frames: PASS`,
+  `Frame slot reuse: PASS`, `Frame probe: PASS`를 순서대로 확인한다.
+  4 KiB 프레임 두 개를 동시에 매핑하고 재매핑 후에도 값을 확인한 뒤 처음 사용한
+  untyped와 슬롯으로 다시 할당해야 통과한다.
 
 `limine.conf` 의 `module_path: boot():/boot/y4-roottask.elf` 가 root
 task ELF 를 multiboot1 module 로 노출하면, seL4 가 이를 `boot_module`
